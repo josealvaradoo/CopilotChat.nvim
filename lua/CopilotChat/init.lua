@@ -2,6 +2,8 @@ local async = require('plenary.async')
 local log = require('plenary.log')
 local client = require('CopilotChat.client')
 local constants = require('CopilotChat.constants')
+local functions = require('CopilotChat.functions')
+local notify = require('CopilotChat.notify')
 local prompts = require('CopilotChat.prompts')
 local select = require('CopilotChat.select')
 local utils = require('CopilotChat.utils')
@@ -135,7 +137,7 @@ local function finish(start_of_chat)
     prompt_content = prompt_content .. '\n'
   end
 
-  if not utils.empty(tool_calls) then
+  if not utils.empty(tool_calls) and not M.config.auto_execute_tools then
     for _, tool_call in ipairs(tool_calls) do
       prompt_content = prompt_content .. string.format('#%s:%s\n', tool_call.name, tool_call.id)
     end
@@ -440,21 +442,25 @@ function M.ask(prompt, config)
 
       if not config.headless then
         utils.schedule_main()
-        local assistant_message = M.chat:get_message(constants.ROLE.ASSISTANT)
-        if assistant_message and assistant_message.tool_calls then
-          local handled_ids = {}
-          for _, tool in ipairs(resolved_tools) do
-            handled_ids[tool.id] = true
-          end
 
-          -- If we skipped any tool calls, send that as result
-          for _, tool_call in ipairs(assistant_message.tool_calls) do
-            if not handled_ids[tool_call.id] then
-              table.insert(resolved_tools, {
-                id = tool_call.id,
-                result = 'User skipped this function call.',
-              })
-              handled_ids[tool_call.id] = true
+        -- Manual tool flow: only when auto_execute_tools is off
+        if not config.auto_execute_tools then
+          local assistant_message = M.chat:get_message(constants.ROLE.ASSISTANT)
+          if assistant_message and assistant_message.tool_calls then
+            local handled_ids = {}
+            for _, tool in ipairs(resolved_tools) do
+              handled_ids[tool.id] = true
+            end
+
+            -- If we skipped any tool calls, send that as result
+            for _, tool_call in ipairs(assistant_message.tool_calls) do
+              if not handled_ids[tool_call.id] then
+                table.insert(resolved_tools, {
+                  id = tool_call.id,
+                  result = 'User skipped this function call.',
+                })
+                handled_ids[tool_call.id] = true
+              end
             end
           end
         end
@@ -520,9 +526,169 @@ function M.ask(prompt, config)
         return
       end
 
+      -- Agentic loop: auto-execute tool calls and feed results back to the AI
+      local source = M.chat:get_source()
+      local tools_map = {}
+      for _, tool in ipairs(functions.parse_tools(config.functions)) do
+        tools_map[tool.name] = tool
+      end
+
+      local iteration = 0
+      while
+        ask_response
+        and ask_response.message.tool_calls
+        and not utils.empty(ask_response.message.tool_calls)
+        and config.auto_execute_tools
+        and iteration < config.max_tool_iterations
+      do
+        iteration = iteration + 1
+
+        -- Show the assistant message (with tool_calls) in the chat buffer
+        if not config.headless then
+          utils.schedule_main()
+          local assistant_msg = ask_response.message
+          assistant_msg.content = vim.trim(assistant_msg.content)
+          if not utils.empty(assistant_msg.content) then
+            assistant_msg.content = '\n' .. assistant_msg.content .. '\n'
+          else
+            assistant_msg.content = ''
+          end
+          M.chat:add_message(assistant_msg, true)
+        end
+
+        -- Execute each tool call
+        for _, tool_call in ipairs(ask_response.message.tool_calls) do
+          notify.publish(
+            notify.STATUS,
+            string.format('Running tool: %s (%d/%d)', tool_call.name, iteration, config.max_tool_iterations)
+          )
+
+          local tool_fn = config.functions[tool_call.name]
+          if not tool_fn then
+            log.warn('Tool not found: ' .. tool_call.name)
+            if not config.headless then
+              utils.schedule_main()
+              M.chat:add_message({
+                id = tool_call.id,
+                role = constants.ROLE.TOOL,
+                tool_call_id = tool_call.id,
+                content = '\nTool not found: ' .. tool_call.name .. '\n',
+              })
+            end
+          else
+            local input = utils.json_decode(tool_call.arguments)
+            local schema = tools_map[tool_call.name] and tools_map[tool_call.name].schema or nil
+            input = functions.parse_input(input, schema)
+
+            local ok, output
+            if config.stop_on_function_failure then
+              output = tool_fn.resolve(input, source)
+              ok = true
+            else
+              ok, output = pcall(tool_fn.resolve, input, source)
+            end
+
+            local result = ''
+            if not ok then
+              result = utils.make_string(output)
+            else
+              for _, content in ipairs(output) do
+                if content then
+                  if content.uri then
+                    if
+                      not vim.tbl_contains(resolved_resources, function(resource)
+                        return resource.uri == content.uri
+                      end, { predicate = true })
+                    then
+                      table.insert(resolved_resources, content)
+                    end
+                    result = result .. '##' .. content.uri .. '\n'
+                  else
+                    result = result .. (content.data or '') .. '\n'
+                  end
+                end
+              end
+            end
+
+            if not config.headless then
+              utils.schedule_main()
+              M.chat:add_message({
+                id = tool_call.id,
+                role = constants.ROLE.TOOL,
+                tool_call_id = tool_call.id,
+                content = '\n' .. result .. '\n',
+              })
+            end
+          end
+        end
+
+        -- Re-ask with updated history
+        if not config.headless then
+          history = M.chat:get_messages()
+        else
+          -- In headless mode, build history manually with tool results
+          table.insert(history, ask_response.message)
+          for _, tool_call in ipairs(ask_response.message.tool_calls) do
+            local tool_fn = config.functions[tool_call.name]
+            if tool_fn then
+              local input = utils.json_decode(tool_call.arguments)
+              local schema = tools_map[tool_call.name] and tools_map[tool_call.name].schema or nil
+              input = functions.parse_input(input, schema)
+              local ok, output = pcall(tool_fn.resolve, input, source)
+              local result = ok
+                  and vim
+                    .iter(output)
+                    :map(function(c)
+                      return c.data or ('##' .. (c.uri or ''))
+                    end)
+                    :join('\n')
+                or utils.make_string(output)
+              table.insert(history, {
+                role = constants.ROLE.TOOL,
+                tool_call_id = tool_call.id,
+                content = result,
+              })
+            end
+          end
+        end
+
+        notify.publish(notify.STATUS, 'Thinking')
+        ask_response = client:ask({
+          headless = config.headless,
+          history = history,
+          resources = resolved_resources,
+          tools = selected_tools,
+          system_prompt = system_prompt,
+          model = selected_model,
+          temperature = config.temperature,
+          on_progress = vim.schedule_wrap(function(message)
+            if not config.headless then
+              M.chat:add_message(message)
+            end
+          end),
+        })
+
+        -- If cancelled during re-ask, stop the loop
+        if ask_response == nil then
+          return
+        end
+      end
+
+      -- If there was no error and no response, it means job was canceled
+      if ask_response == nil then
+        return
+      end
+
       local response = ask_response.message
       local token_count = ask_response.token_count
       local token_max_count = ask_response.token_max_count
+
+      -- Strip tool_calls from the final response if they were not auto-executed
+      -- (e.g. max_tool_iterations reached). This prevents orphaned tool_calls
+      -- in chat history that would cause API errors on the next prompt.
+      if config.auto_execute_tools and response.tool_calls then
+        response.tool_calls = nil
+      end
 
       -- Call the callback function
       if config.callback then

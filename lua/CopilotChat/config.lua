@@ -35,6 +35,8 @@
 ---@field auto_fold boolean?
 ---@field insert_at_end boolean?
 ---@field clear_chat_on_new_prompt boolean?
+---@field auto_execute_tools boolean?
+---@field max_tool_iterations number?
 ---@field stop_on_function_failure boolean?
 
 --- CopilotChat default configuration
@@ -97,6 +99,8 @@ return {
   auto_insert_mode = false, -- Automatically enter insert mode when opening window and on new prompt
   insert_at_end = false, -- Move cursor to end of buffer when inserting text
   clear_chat_on_new_prompt = false, -- Clears chat on every new prompt
+  auto_execute_tools = true, -- Automatically execute tool calls without user confirmation (agentic loop)
+  max_tool_iterations = 25, -- Maximum number of auto-execute tool call cycles per prompt
   stop_on_function_failure = false, -- Stop processing prompt if any function fails (preserves quota)
 
   -- Static config starts here (can be configured only via setup function)
